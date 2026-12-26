@@ -42,6 +42,7 @@ use std::sync::{
 #[derive(Clone)]
 pub struct MapHandle<K, V> {
     bsize: usize,
+    bmask: usize,
     size: Arc<AtomicUsize>,
     mp: Arc<Vec<LinkedList<K, V>>>,
 }
@@ -64,10 +65,26 @@ impl<K, V> MapHandle<K, V> {
             v.push(LinkedList::default());
         }
 
+        let bmask = if nbuckets.is_power_of_two() {
+            nbuckets - 1
+        } else {
+            usize::MAX
+        };
+
         Map {
             bsize: nbuckets,
+            bmask,
             size: Arc::new(AtomicUsize::new(0)),
             mp: Arc::new(v),
+        }
+    }
+
+    #[inline(always)]
+    fn bucket_index(&self, hash: usize) -> usize {
+        if self.bmask != usize::MAX {
+            hash & self.bmask
+        } else {
+            hash % self.bsize
         }
     }
 
@@ -135,7 +152,7 @@ where
         key.hash(&mut hsh);
         let h = hsh.finish() as usize;
 
-        let ndx = h % self.bsize;
+        let ndx = self.bucket_index(h);
         let ret = self.mp[ndx].insert((key, value));
 
         return match ret {
@@ -164,7 +181,7 @@ where
         key.hash(&mut hsh);
         let h = hsh.finish() as usize;
 
-        let ndx = h % self.bsize;
+        let ndx = self.bucket_index(h);
 
         self.mp[ndx].get(key)
     }
@@ -186,7 +203,7 @@ where
         key.hash(&mut hsh);
         let h = hsh.finish() as usize;
 
-        let ndx = h % self.bsize;
+        let ndx = self.bucket_index(h);
 
         if self.mp[ndx].remove(key) {
             self.size.fetch_sub(1, Ordering::SeqCst);
@@ -210,6 +227,54 @@ where
         }
         let ret: String = all.chars().skip(0).take(all.len() - 2).collect();
         write!(f, "[{}]", ret)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_index_matches_modulo() {
+        let capacities = [1usize, 2, 3, 4, 5, 7, 8, 15, 16, 17, 64, 100, 1000, 1024];
+        let hashes = [
+            0usize,
+            1,
+            2,
+            7,
+            8,
+            15,
+            16,
+            999,
+            1023,
+            1024,
+            1025,
+            0xdead_beef,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        for &cap in &capacities {
+            let map: Map<usize, usize> = Map::with_capacity(cap);
+            for &h in &hashes {
+                assert_eq!(map.bucket_index(h), h % cap);
+            }
+        }
+    }
+
+    #[test]
+    fn crossbeam_pow2_and_non_pow2_ops() {
+        for &cap in &[1usize, 7, 16, 100] {
+            let map = Map::with_capacity(cap);
+            for k in 0..200usize {
+                assert_eq!(map.insert(k, k * 2), None);
+            }
+            for k in 0..200usize {
+                assert_eq!(map.get(&k), Some(k * 2));
+                assert_eq!(map.insert(k, k * 3), Some(k * 2));
+                assert_eq!(map.get(&k), Some(k * 3));
+            }
+            assert_eq!(map.len(), 200);
+        }
     }
 }
 
