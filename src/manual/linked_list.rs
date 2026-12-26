@@ -67,31 +67,49 @@ where
         val: V,
         remove_nodes: &mut Vec<*mut Node<K, V>>,
     ) -> Option<*mut V> {
-        let mut new_node = Box::new(Node::new(key, val));
+        let mut key_opt = Some(key);
+        let mut new_node: Option<Box<Node<K, V>>> = None;
         let mut left_node = ptr::null_mut();
+        let tail = self.tail.load(Ordering::Relaxed);
 
         loop {
-            let right_node =
-                self.search(new_node.key.as_ref().unwrap(), &mut left_node, remove_nodes);
+            let right_node = {
+                let search_key = match new_node {
+                    Some(ref n) => n.key.as_ref().unwrap(),
+                    None => key_opt.as_ref().unwrap(),
+                };
+                self.search(search_key, &mut left_node, remove_nodes)
+            };
 
-            if right_node != self.tail.load(OSC)
-                && unsafe { &*right_node }
+            let key_matches = right_node != tail && {
+                let search_key = match new_node {
+                    Some(ref n) => n.key.as_ref().unwrap(),
+                    None => key_opt.as_ref().unwrap(),
+                };
+                unsafe { &*right_node }
                     .key
                     .as_ref()
-                    .map(|k| k == new_node.key.as_ref().unwrap())
+                    .map(|k| k == search_key)
                     .unwrap_or(false)
-            {
+            };
+
+            if key_matches {
                 let rn = unsafe { &*right_node };
                 let v = Box::new(val);
                 let old = rn.val.swap(Box::into_raw(v), OSC);
-                // drop(new_node);
-                remove_nodes.push(Box::into_raw(new_node));
+                if let Some(node) = new_node {
+                    remove_nodes.push(Box::into_raw(node));
+                }
                 return Some(old);
             }
 
-            new_node.next.store(right_node, OSC);
+            let node = match new_node.take() {
+                Some(n) => n,
+                None => Box::new(Node::new(key_opt.take().unwrap(), val)),
+            };
+            node.next.store(right_node, OSC);
 
-            let new_node_ptr = Box::into_raw(new_node);
+            let new_node_ptr = Box::into_raw(node);
             if unsafe { &*left_node }
                 .next
                 .compare_and_swap(right_node, new_node_ptr, OSC)
@@ -99,24 +117,33 @@ where
             {
                 return None;
             }
-            new_node = unsafe { Box::from_raw(new_node_ptr) };
+            new_node = Some(unsafe { Box::from_raw(new_node_ptr) });
         }
     }
 
-    pub(super) fn get(&self, search_key: &K, remove_nodes: &mut Vec<*mut Node<K, V>>) -> Option<V> {
-        let mut left_node = ptr::null_mut();
-        let right_node = self.search(&search_key, &mut left_node, remove_nodes);
-        if right_node == self.tail.load(OSC)
-            || unsafe { &*right_node }
-                .key
-                .as_ref()
-                .map(|k| k != search_key)
-                .unwrap_or(true)
-        {
-            None
-        } else {
-            unsafe { Some(*(&*right_node).val.load(OSC)) }
+    pub(super) fn get(&self, search_key: &K, _remove_nodes: &mut Vec<*mut Node<K, V>>) -> Option<V> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Relaxed);
+        let mut curr = Self::get_unmarked_reference(unsafe { &*head }.next.load(Ordering::Acquire));
+
+        while curr != tail {
+            let node = unsafe { &*curr };
+            let next = node.next.load(Ordering::Acquire);
+            if !Self::is_marked_reference(next) {
+                if let Some(ref k) = node.key {
+                    match k.cmp(search_key) {
+                        ::std::cmp::Ordering::Less => {}
+                        ::std::cmp::Ordering::Equal => {
+                            return Some(unsafe { *node.val.load(Ordering::Acquire) });
+                        }
+                        ::std::cmp::Ordering::Greater => return None,
+                    }
+                }
+            }
+            curr = Self::get_unmarked_reference(next);
         }
+
+        None
     }
 
     pub(super) fn delete(

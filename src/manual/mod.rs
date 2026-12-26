@@ -37,14 +37,21 @@ const REFRESH_RATE: usize = 1000;
 
 struct Table<K, V> {
     nbuckets: usize,
+    bmask: usize,
     map: Vec<LinkedList<K, V>>,
     nitems: AtomicUsize,
 }
 
 impl<K, V> Table<K, V> {
     fn new(num_of_buckets: usize) -> Self {
+        let bmask = if num_of_buckets.is_power_of_two() {
+            num_of_buckets - 1
+        } else {
+            usize::MAX
+        };
         let mut t = Table {
             nbuckets: num_of_buckets,
+            bmask,
             map: Vec::with_capacity(num_of_buckets),
             nitems: AtomicUsize::new(0),
         };
@@ -54,6 +61,15 @@ impl<K, V> Table<K, V> {
         }
 
         t
+    }
+
+    #[inline(always)]
+    fn bucket_index(&self, hash: usize) -> usize {
+        if self.bmask != usize::MAX {
+            hash & self.bmask
+        } else {
+            hash % self.nbuckets
+        }
     }
 }
 
@@ -66,7 +82,7 @@ where
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         let hash: usize = hasher.finish() as usize;
-        let index = hash % self.nbuckets;
+        let index = self.bucket_index(hash);
 
         let ret = self.map[index].insert(key, value, remove_nodes);
 
@@ -81,7 +97,7 @@ where
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         let hash: usize = hasher.finish() as usize;
-        let index = hash % self.nbuckets;
+        let index = self.bucket_index(hash);
 
         self.map[index].get(key, remove_nodes)
     }
@@ -90,7 +106,7 @@ where
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         let hash: usize = hasher.finish() as usize;
-        let index = hash % self.nbuckets;
+        let index = self.bucket_index(hash);
 
         let ret = self.map[index].delete(key, remove_nodes);
 
@@ -109,8 +125,10 @@ where
 pub struct MapHandle<K, V> {
     map: Arc<Map<K, V>>,
     epoch_counter: Arc<AtomicUsize>,
+    local_epoch: usize,
     remove_nodes: Vec<*mut Node<K, V>>,
     remove_val: Vec<*mut V>,
+    started_epochs: Vec<usize>,
     refresh: usize,
 }
 
@@ -125,21 +143,41 @@ impl<K, V> MapHandle<K, V>
 where
     V: Debug,
 {
+    #[inline(always)]
+    fn enter_epoch(&mut self) {
+        let next = self.local_epoch.wrapping_add(1);
+        self.local_epoch = next;
+        self.epoch_counter.store(next, OSC);
+    }
+
+    #[inline(always)]
+    fn exit_epoch(&mut self) {
+        let next = self.local_epoch.wrapping_add(1);
+        self.local_epoch = next;
+        self.epoch_counter.store(next, Ordering::Release);
+    }
+
     fn cleanup(&mut self) {
+        if self.remove_nodes.is_empty() && self.remove_val.is_empty() {
+            return;
+        }
+
         //epoch set up, load all of the values
-        let mut started = Vec::new();
+        self.started_epochs.clear();
         let handles_map = self.map.handles.read().unwrap();
+        self.started_epochs.reserve(handles_map.len());
         for h in handles_map.iter() {
-            started.push(h.load(OSC));
+            self.started_epochs.push(h.load(OSC));
         }
         for (i, h) in handles_map.iter().enumerate() {
-            if started[i] % 2 == 0 {
+            let started_i = self.started_epochs[i];
+            if started_i & 1 == 0 {
                 continue;
             }
             let mut check = h.load(OSC);
             let mut iter = 0;
-            while (check <= started[i]) && (check % 2 == 1) {
-                if iter % 4 == 0 {
+            while (check <= started_i) && (check & 1 == 1) {
+                if iter & 3 == 0 {
                     // we may be waiting for a thread that isn't currently running
                     thread::yield_now();
                 }
@@ -148,6 +186,7 @@ where
                 //do nothing, epoch spinning
             }
         }
+        drop(handles_map);
 
         //physical deletion, epoch has rolled over so we are safe to proceed with physical deletion
         //epoch rolled over, so we know we have exclusive access to the node
@@ -164,9 +203,9 @@ where
             drop(unsafe { Box::from_raw(*to_drop) });
         }
 
-        //reset
-        self.remove_nodes = Vec::new();
-        self.remove_val = Vec::new();
+        //reset (retain heap capacity across cleanups)
+        self.remove_nodes.clear();
+        self.remove_val.clear();
     }
 }
 
@@ -199,9 +238,9 @@ where
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.refresh = self.refresh + 1;
 
-        self.epoch_counter.fetch_add(1, OSC);
+        self.enter_epoch();
         let val = self.map.table.insert(key, value, &mut self.remove_nodes);
-        self.epoch_counter.fetch_add(1, OSC);
+        self.exit_epoch();
 
         let mut ret = None;
 
@@ -234,9 +273,9 @@ where
     pub fn get(&mut self, key: &K) -> Option<V> {
         self.refresh = self.refresh + 1;
 
-        self.epoch_counter.fetch_add(1, OSC);
+        self.enter_epoch();
         let ret = self.map.table.get(key, &mut self.remove_nodes);
-        self.epoch_counter.fetch_add(1, OSC);
+        self.exit_epoch();
 
         if self.refresh == REFRESH_RATE {
             self.refresh = 0;
@@ -262,9 +301,9 @@ where
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.refresh = self.refresh + 1;
 
-        self.epoch_counter.fetch_add(1, OSC);
+        self.enter_epoch();
         let ret = self.map.table.delete(key, &mut self.remove_nodes);
-        self.epoch_counter.fetch_add(1, OSC);
+        self.exit_epoch();
 
         if self.refresh == REFRESH_RATE {
             self.refresh = 0;
@@ -312,8 +351,10 @@ impl<K, V> Clone for MapHandle<K, V> {
         let ret = Self {
             map: Arc::clone(&self.map),
             epoch_counter: Arc::new(AtomicUsize::new(0)),
+            local_epoch: 0,
             remove_nodes: Vec::new(),
             remove_val: Vec::new(),
+            started_epochs: Vec::new(),
             refresh: 0,
         };
 
@@ -346,8 +387,10 @@ impl<K, V> Map<K, V> {
         let ret = MapHandle {
             map: Arc::new(new_hashmap),
             epoch_counter: Arc::new(AtomicUsize::new(0)),
+            local_epoch: 0,
             remove_nodes: Vec::new(),
             remove_val: Vec::new(),
+            started_epochs: Vec::new(),
             refresh: 0,
         };
 
@@ -467,6 +510,45 @@ mod tests {
         assert_eq!(new_hashmap.get(&1).unwrap(), 1);
         assert_eq!(new_hashmap.get(&0).unwrap(), 0);
         assert!(new_hashmap.get(&3).unwrap() != 2); // test that it changed
+    }
+
+    #[test]
+    fn bucket_index_and_reclaim_parity() {
+        let capacities = [1usize, 2, 3, 4, 7, 8, 16, 100, 1000, 1024];
+        let hashes = [0usize, 1, 7, 8, 999, 1023, 1024, 0xdead_beef, usize::MAX];
+        for &cap in &capacities {
+            let table: Table<usize, usize> = Table::new(cap);
+            for &h in &hashes {
+                assert_eq!(table.bucket_index(h), h % cap);
+            }
+        }
+
+        // Exercise > REFRESH_RATE reads, updates, and removals on pow2 and non-pow2 maps.
+        for &cap in &[1usize, 7, 16, 64] {
+            let mut map = Map::with_capacity(cap);
+            for k in 0..256usize {
+                assert_eq!(map.insert(k, k), None);
+            }
+            for round in 1..=5usize {
+                for k in 0..256usize {
+                    assert_eq!(map.insert(k, k + round), Some(k + round - 1));
+                }
+            }
+            for _ in 0..5 {
+                for k in 0..256usize {
+                    assert_eq!(map.get(&k), Some(k + 5));
+                }
+                assert_eq!(map.get(&9999), None);
+            }
+            for k in 0..128usize {
+                assert_eq!(map.remove(&k), Some(k + 5));
+                assert_eq!(map.get(&k), None);
+            }
+            for k in 128..256usize {
+                assert_eq!(map.get(&k), Some(k + 5));
+            }
+            assert_eq!(map.len(), 128);
+        }
     }
 
     // /**
