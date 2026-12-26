@@ -25,7 +25,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
@@ -147,13 +147,23 @@ where
     fn enter_epoch(&mut self) {
         let next = self.local_epoch.wrapping_add(1);
         self.local_epoch = next;
-        self.epoch_counter.store(next, OSC);
+        // Release ensures that if cleanup() observes this odd epoch (after
+        // missing our prior even exit), all reads from earlier epochs
+        // happen-before reclamation.
+        self.epoch_counter.store(next, Ordering::Release);
+        // SeqCst fence pairs with the SeqCst fence in cleanup() so either
+        // cleanup() observes this odd epoch or subsequent Acquire loads in
+        // LinkedList observe every unlink/swap retired before cleanup().
+        fence(OSC);
     }
 
     #[inline(always)]
     fn exit_epoch(&mut self) {
         let next = self.local_epoch.wrapping_add(1);
         self.local_epoch = next;
+        // Release ensures all reads of nodes and values in this epoch
+        // happen-before any reclaimer observes this even epoch (or a later
+        // Release store) and frees them.
         self.epoch_counter.store(next, Ordering::Release);
     }
 
@@ -165,23 +175,26 @@ where
         //epoch set up, load all of the values
         self.started_epochs.clear();
         let handles_map = self.map.handles.read().unwrap();
+        // Pair with enter_epoch()'s SeqCst fence so every prior unlink and
+        // value swap is ordered before the handle epoch loads below.
+        fence(OSC);
         self.started_epochs.reserve(handles_map.len());
         for h in handles_map.iter() {
-            self.started_epochs.push(h.load(OSC));
+            self.started_epochs.push(h.load(Ordering::Acquire));
         }
         for (i, h) in handles_map.iter().enumerate() {
             let started_i = self.started_epochs[i];
             if started_i & 1 == 0 {
                 continue;
             }
-            let mut check = h.load(OSC);
+            let mut check = h.load(Ordering::Acquire);
             let mut iter = 0;
             while (check <= started_i) && (check & 1 == 1) {
                 if iter & 3 == 0 {
                     // we may be waiting for a thread that isn't currently running
                     thread::yield_now();
                 }
-                check = h.load(OSC);
+                check = h.load(Ordering::Acquire);
                 iter += 1;
                 //do nothing, epoch spinning
             }
@@ -548,6 +561,35 @@ mod tests {
                 assert_eq!(map.get(&k), Some(k + 5));
             }
             assert_eq!(map.len(), 128);
+        }
+    }
+
+    #[test]
+    fn concurrent_reclaim_readers_and_mutators() {
+        let map = Map::with_capacity(16);
+        let mut threads = Vec::new();
+        for tid in 0..8usize {
+            let mut h = map.clone();
+            threads.push(thread::spawn(move || {
+                for iter in 0..40_000usize {
+                    let k = (iter + tid) & 31;
+                    if tid < 4 {
+                        if let Some(v) = h.get(&k) {
+                            assert_eq!(v & 31, k);
+                        }
+                    } else if iter & 1 == 0 {
+                        let v = (iter << 5) | k;
+                        if let Some(old) = h.insert(k, v) {
+                            assert_eq!(old & 31, k);
+                        }
+                    } else if let Some(old) = h.remove(&k) {
+                        assert_eq!(old & 31, k);
+                    }
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
         }
     }
 

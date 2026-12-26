@@ -121,7 +121,15 @@ where
         }
     }
 
-    pub(super) fn get(&self, search_key: &K, _remove_nodes: &mut Vec<*mut Node<K, V>>) -> Option<V> {
+    // Wait-free read traversal. Acquire loads are reclamation-safe because
+    // MapHandle::enter_epoch publishes the odd epoch and executes a SeqCst
+    // fence before calling get(), pairing with the SeqCst fence before handle
+    // epoch loads in MapHandle::cleanup().
+    pub(super) fn get(
+        &self,
+        search_key: &K,
+        _remove_nodes: &mut Vec<*mut Node<K, V>>,
+    ) -> Option<V> {
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Relaxed);
         let mut curr = Self::get_unmarked_reference(unsafe { &*head }.next.load(Ordering::Acquire));
